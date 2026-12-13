@@ -7,7 +7,7 @@ off. Personal tool, one user, no installer.
 - Repository: <https://github.com/niko-vr/sleep-toggle>
 - Download the built app (Windows 64-bit): open the latest release,
   <https://github.com/niko-vr/sleep-toggle/releases/latest>, and take the
-  `SleepToggle-<version>-win64.zip` asset. Unzip the folder, then run
+  `SleepToggle-windows.zip` asset. Unzip the folder, then run
   `SleepToggle.exe` inside it. The whole folder is needed: the program is a
   one-folder build.
 - Default hotkey: `Ctrl+Alt+S` — press it once to stop sleep, press it again to
@@ -135,6 +135,8 @@ with sleep allowed. A stale "blocked" record never takes effect.
 
 ## Build
 
+Local build (Python on Windows):
+
 ```
 build.bat
 ```
@@ -143,6 +145,17 @@ It creates `.venv`, installs PyInstaller, draws the icons, and produces
 `dist\SleepToggle\SleepToggle.exe`. `--onedir` is used on purpose: onefile
 unpacks into `%TEMP%` on every launch and costs seconds of startup. Nothing but
 the standard library is bundled, so the folder is about 12 MB.
+
+GitHub Actions build: `.github/workflows/build.yml` runs the same PyInstaller
+command on `windows-latest`.
+
+- A push of a `v*` tag (for example `v1.1.0`) builds the .exe and attaches
+  `SleepToggle-windows.zip` to the release of that tag.
+- A manual run is available from the **Actions** tab: pick `build` and click
+  **Run workflow**. A manual run keeps the zip as a build artifact; it makes no
+  release, because no tag is pushed.
+- The workflow makes no tag and no version bump. Do both by hand before a
+  release.
 
 ## Remove the app completely
 
