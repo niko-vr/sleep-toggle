@@ -1,9 +1,17 @@
 """SleepToggle - tray app that blocks Windows sleep until the user switches it off.
 
 Blocked state is a SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
-ES_DISPLAY_REQUIRED) request held by this process. No power setting and no
-registry power key is touched, so the request disappears with the process.
+ES_DISPLAY_REQUIRED) request held by this process, plus two companions:
 
+- Autostart: an optional per-user Run entry (HKCU) that points at this exe.
+- Window hiding: while the block is on, a WinEvent hook worker hides new
+  top-level windows and shows them again when the block ends.
+- Closed lid: while the block is on, the active power scheme's lid action is
+  set to "do nothing" and restored on release. The previous values are kept in
+  memory and restored on exit (also on logoff), so the scheme is never left
+  changed.
+
+The Win32 bindings and those three features live in win_platform.py.
 Standard library only: ctypes for Win32, tkinter is not used at all.
 """
 
@@ -11,219 +19,15 @@ import ctypes
 import json
 import os
 import sys
-import time
-import winreg
 from ctypes import wintypes as wt
 
-APP_NAME = "SleepToggle"
-APP_TITLE = "SleepToggle"
-CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
-CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-LOG_PATH = os.path.join(CONFIG_DIR, "sleep-toggle.log")
+from win_platform import *  # noqa: F401,F403 - Win32 constants, handles and helpers
+from win_platform import log
 
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_VALUE = "SleepToggle"
+APP_VERSION = "1.1.0"
+DEFAULT_HOTKEY = "Ctrl+Alt+S"
 MUTEX_NAME = "Local\\SleepToggle-single-instance"
 WAKE_MESSAGE_NAME = "SleepToggleWakeUp"
-
-DEFAULT_HOTKEY = "Ctrl+Alt+S"
-
-# SetThreadExecutionState flags
-ES_CONTINUOUS = 0x80000000
-ES_SYSTEM_REQUIRED = 0x00000001
-ES_DISPLAY_REQUIRED = 0x00000002
-
-# RegisterHotKey modifiers
-MOD_ALT = 0x0001
-MOD_CONTROL = 0x0002
-MOD_SHIFT = 0x0004
-MOD_WIN = 0x0008
-MOD_NOREPEAT = 0x4000
-
-# Window messages and styles
-WM_DESTROY = 0x0002
-WM_CLOSE = 0x0010
-WM_COMMAND = 0x0111
-WM_TIMER = 0x0113
-WM_HOTKEY = 0x0312
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_SYSKEYDOWN = 0x0104
-WM_SYSKEYUP = 0x0105
-WM_RBUTTONUP = 0x0205
-WM_CONTEXTMENU = 0x007B
-WM_SETFONT = 0x0030
-WM_SETTEXT = 0x000C
-WM_CTLCOLORSTATIC = 0x0138
-COLOR_3DFACE = 15
-TRANSPARENT = 1
-IDC_ARROW = 32512
-WM_APP = 0x8000
-WM_TRAY = WM_APP + 1
-
-WS_POPUP = 0x80000000
-WS_CAPTION = 0x00C00000
-WS_SYSMENU = 0x00080000
-WS_CHILD = 0x40000000
-WS_VISIBLE = 0x10000000
-WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_TOPMOST = 0x00000008
-SW_SHOW = 5
-SW_HIDE = 0
-
-MF_STRING = 0x00000000
-MF_SEPARATOR = 0x00000800
-MF_CHECKED = 0x00000008
-TPM_RETURNCMD = 0x0100
-TPM_RIGHTBUTTON = 0x0002
-TPM_BOTTOMALIGN = 0x0020
-
-NIM_ADD = 0x00000000
-NIM_MODIFY = 0x00000001
-NIM_DELETE = 0x00000002
-NIF_MESSAGE = 0x00000001
-NIF_ICON = 0x00000002
-NIF_TIP = 0x00000004
-NIF_INFO = 0x00000010
-NIIF_INFO = 0x00000001
-NIIF_WARNING = 0x00000002
-
-IMAGE_ICON = 1
-LR_LOADFROMFILE = 0x00000010
-LR_DEFAULTSIZE = 0x00000040
-
-HOTKEY_ID = 1
-TIMER_ID = 1
-
-MB_OK = 0x00000000
-MB_ICONINFORMATION = 0x00000040
-MB_ICONERROR = 0x00000010
-MB_SETFOREGROUND = 0x00010000
-
-ERROR_ALREADY_EXISTS = 183
-STOCK_DEFAULT_GUI_FONT = 17
-
-TRAY_CLASS = "SleepToggleTrayWnd"
-CAPTURE_CLASS = "SleepToggleHotkeyWnd"
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-LRESULT = ctypes.c_ssize_t
-
-
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wt.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wt.HANDLE),
-        ("hIcon", wt.HANDLE),
-        ("hCursor", wt.HANDLE),
-        ("hbrBackground", wt.HANDLE),
-        ("lpszMenuName", wt.LPCWSTR),
-        ("lpszClassName", wt.LPCWSTR),
-    ]
-
-
-class GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wt.DWORD),
-        ("Data2", wt.WORD),
-        ("Data3", wt.WORD),
-        ("Data4", ctypes.c_byte * 8),
-    ]
-
-
-class NOTIFYICONDATAW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wt.DWORD),
-        ("hWnd", wt.HWND),
-        ("uID", wt.UINT),
-        ("uFlags", wt.UINT),
-        ("uCallbackMessage", wt.UINT),
-        ("hIcon", wt.HANDLE),
-        ("szTip", wt.WCHAR * 128),
-        ("dwState", wt.DWORD),
-        ("dwStateMask", wt.DWORD),
-        ("szInfo", wt.WCHAR * 256),
-        ("uVersion", wt.UINT),
-        ("szInfoTitle", wt.WCHAR * 64),
-        ("dwInfoFlags", wt.DWORD),
-        ("guidItem", GUID),
-        ("hBalloonIcon", wt.HANDLE),
-    ]
-
-
-# --- prototypes -----------------------------------------------------------
-user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-user32.DefWindowProcW.restype = LRESULT
-user32.CreateWindowExW.argtypes = [
-    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wt.HWND, wt.HANDLE, wt.HANDLE, wt.LPVOID,
-]
-user32.CreateWindowExW.restype = wt.HWND
-user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
-user32.RegisterClassW.restype = ctypes.c_ushort
-user32.LoadImageW.argtypes = [wt.HANDLE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
-user32.LoadImageW.restype = wt.HANDLE
-user32.DestroyIcon.argtypes = [wt.HANDLE]
-user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
-user32.RegisterHotKey.restype = wt.BOOL
-user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
-user32.UnregisterHotKey.restype = wt.BOOL
-user32.CreatePopupMenu.restype = wt.HANDLE
-user32.AppendMenuW.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
-user32.AppendMenuW.restype = wt.BOOL
-user32.TrackPopupMenu.argtypes = [
-    wt.HANDLE, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, wt.LPVOID,
-]
-user32.TrackPopupMenu.restype = ctypes.c_int
-user32.SetMenuDefaultItem.argtypes = [wt.HANDLE, wt.UINT, wt.UINT]
-user32.DestroyMenu.argtypes = [wt.HANDLE]
-user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
-user32.SetForegroundWindow.argtypes = [wt.HWND]
-user32.SetFocus.argtypes = [wt.HWND]
-user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-user32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
-user32.GetSysColorBrush.argtypes = [ctypes.c_int]
-user32.GetSysColorBrush.restype = wt.HANDLE
-user32.LoadCursorW.argtypes = [wt.HANDLE, ctypes.c_void_p]
-user32.LoadCursorW.restype = wt.HANDLE
-gdi32.SetBkMode.argtypes = [wt.HANDLE, ctypes.c_int]
-gdi32.SetBkMode.restype = ctypes.c_int
-user32.PostQuitMessage.argtypes = [ctypes.c_int]
-user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
-user32.FindWindowW.restype = wt.HWND
-user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
-user32.RegisterWindowMessageW.restype = wt.UINT
-user32.SendMessageW.restype = LRESULT
-user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
-user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID]
-user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
-user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
-user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
-user32.DispatchMessageW.restype = LRESULT
-
-shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
-shell32.Shell_NotifyIconW.restype = wt.BOOL
-
-kernel32.SetThreadExecutionState.argtypes = [ctypes.c_ulong]
-kernel32.SetThreadExecutionState.restype = ctypes.c_ulong
-kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
-kernel32.CreateMutexW.restype = wt.HANDLE
-kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
-kernel32.GetModuleHandleW.restype = wt.HANDLE
-
-gdi32.GetStockObject.argtypes = [ctypes.c_int]
-gdi32.GetStockObject.restype = wt.HANDLE
 
 
 # --- key names ------------------------------------------------------------
@@ -256,27 +60,19 @@ def key_name(vk):
     return KEY_NAMES.get(vk, "VK%02X" % vk)
 
 
-def log(text):
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as handle:
-            handle.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
-    except OSError:
-        pass
-
-
 def resource_path(name):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, "assets", name)
 
 
-def message_box(text, title=APP_TITLE, flags=MB_OK | MB_ICONINFORMATION):
-    user32.MessageBoxW(None, text, title, flags | MB_SETFOREGROUND)
-
-
 # --- config ---------------------------------------------------------------
 def default_config():
-    return {"hotkey": DEFAULT_HOTKEY, "start_with_windows": False, "last_state": False}
+    return {
+        "hotkey": DEFAULT_HOTKEY,
+        "start_with_windows": False,
+        "last_state": False,
+        "hide_windows": True,
+    }
 
 
 def load_config():
@@ -289,6 +85,11 @@ def load_config():
                 cfg["hotkey"] = raw["hotkey"].strip()
             cfg["start_with_windows"] = bool(raw.get("start_with_windows", False))
             cfg["last_state"] = bool(raw.get("last_state", False))
+            cfg["hide_windows"] = bool(raw.get("hide_windows", True))
+            saved = raw.get("lid_restore")
+            if (isinstance(saved, dict) and isinstance(saved.get("ac"), int)
+                    and isinstance(saved.get("dc"), int)):
+                cfg["lid_restore"] = {"ac": saved["ac"], "dc": saved["dc"]}
     except FileNotFoundError:
         save_config(cfg)
     except (OSError, ValueError) as exc:
@@ -306,35 +107,6 @@ def save_config(cfg):
         os.replace(tmp, CONFIG_PATH)
     except OSError as exc:
         log("config save failed: %s" % exc)
-
-
-# --- start with Windows ---------------------------------------------------
-def startup_installed():
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
-            winreg.QueryValueEx(key, RUN_VALUE)
-            return True
-    except OSError:
-        return False
-
-
-def set_startup(enabled):
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE
-        ) as key:
-            if enabled:
-                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, '"%s"' % sys.executable)
-            else:
-                try:
-                    winreg.DeleteValue(key, RUN_VALUE)
-                except FileNotFoundError:
-                    pass
-        return True
-    except OSError as exc:
-        log("startup change failed: %s" % exc)
-        message_box("Could not change the Windows startup entry:\n\n%s" % exc, flags=MB_OK | MB_ICONERROR)
-        return False
 
 
 # --- hotkey parsing -------------------------------------------------------
@@ -387,11 +159,17 @@ class App:
         self.cap_hwnd = None
         self.cap_hint = None
         self.hotkey_registered = False
-        self.face_brush = user32.GetSysColorBrush(COLOR_3DFACE)
+        self.face_brush = user32.GetSysColorBrush(COLOR_3DFACE) if IS_WINDOWS else None
         self.hicon_allowed = None
         self.hicon_blocked = None
         self._tray_proc = None
         self._capture_proc = None
+        self.lid = LidGuard()
+        self.lid_notify = None
+        self.watcher = WindowWatcher(own_hwnds_provider=self.own_hwnds)
+
+    def own_hwnds(self):
+        return [self.hwnd, self.cap_hwnd]
 
     # -- window plumbing --
     def create_tray_window(self, hinst):
@@ -412,6 +190,32 @@ class App:
             raise ctypes.WinError(ctypes.get_last_error())
         user32.SetTimer(self.hwnd, TIMER_ID, 60000, None)
 
+    def register_lid_notification(self):
+        if not IS_WINDOWS or not self.hwnd:
+            return False
+        try:
+            self.lid_notify = user32.RegisterPowerSettingNotification(
+                self.hwnd, ctypes.byref(GUID_LIDSWITCH_STATE_CHANGE),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        except Exception as exc:
+            self.lid_notify = None
+            log("lid notification failed: %r" % (exc,))
+            return False
+        if not self.lid_notify:
+            log("lid notification failed err=%d" % ctypes.get_last_error())
+            return False
+        log("lid notification registered")
+        return True
+
+    def unregister_lid_notification(self):
+        if self.lid_notify:
+            try:
+                user32.UnregisterPowerSettingNotification(self.lid_notify)
+            except Exception:
+                pass
+            self.lid_notify = None
+
     def load_icons(self, hinst):
         for name in ("sleep_allowed.ico", "sleep_blocked.ico"):
             path = resource_path(name)
@@ -431,9 +235,20 @@ class App:
     def current_icon(self):
         return self.hicon_blocked if self.blocked else self.hicon_allowed
 
+    def lid_short(self):
+        if not self.blocked:
+            return "off"
+        return "held" if self.lid.status == "held" else "not covered"
+
     def tip_text(self):
         state = "Sleep blocked" if self.blocked else "Sleep allowed"
-        return "%s - %s" % (state, self.hotkey)
+        text = "%s - %s" % (state, self.hotkey)
+        if self.blocked:
+            text += " - lid %s" % self.lid_short()
+            hidden = self.watcher.hidden_count()
+            if self.cfg.get("hide_windows") and hidden:
+                text += " - %d hidden" % hidden
+        return text[:127]
 
     def _fill_nid(self, flags):
         nid = NOTIFYICONDATAW()
@@ -485,9 +300,41 @@ class App:
         self.blocked = blocked
         self.cfg["last_state"] = blocked
         save_config(self.cfg)
+        if blocked:
+            self.engage_extras()
+        else:
+            self.release_extras()
         self.refresh_icon()
-        log("state=%s reason=%s hold=0x%08X" % ("blocked" if blocked else "allowed", reason, result))
+        log("state=%s reason=%s hold=0x%08X"
+            % ("blocked" if blocked else "allowed", reason, result))
         return True
+
+    def engage_extras(self):
+        """Window hiding and lid handling that go with the block."""
+        self.watcher.set_enabled(bool(self.cfg.get("hide_windows", True)))
+        self.watcher.set_active(True)
+        if not self.lid.engage():
+            self.balloon("Sleep is blocked, but the closed lid cannot be held: %s. "
+                         "Run SleepToggle as administrator to allow it."
+                         % (self.lid.detail or "the OS refused"), warning=True)
+        elif self.lid.modified:
+            # Kept on disk so a hard crash can be repaired by the next start.
+            self.cfg["lid_restore"] = dict(self.lid.saved)
+            save_config(self.cfg)
+
+    def release_extras(self):
+        self.watcher.set_active(False)
+        self.lid.release()
+        if self.cfg.pop("lid_restore", None) is not None:
+            save_config(self.cfg)
+
+    def recover_lid_restore(self):
+        saved = self.cfg.get("lid_restore")
+        if not saved:
+            return
+        self.lid.recover(saved)
+        self.cfg.pop("lid_restore", None)
+        save_config(self.cfg)
 
     def toggle(self, reason="hotkey"):
         new_state = not self.blocked
@@ -500,6 +347,37 @@ class App:
             kernel32.SetThreadExecutionState(
                 ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
             )
+
+    # -- power events --
+    def on_power_broadcast(self, hwnd, wparam, lparam):
+        try:
+            if wparam == PBT_POWERSETTINGCHANGE and lparam:
+                info = ctypes.cast(lparam, ctypes.POINTER(POWERBROADCAST_SETTING)).contents
+                here = ctypes.string_at(ctypes.byref(info.PowerSetting), ctypes.sizeof(GUID))
+                lid_guid = ctypes.string_at(ctypes.byref(GUID_LIDSWITCH_STATE_CHANGE),
+                                            ctypes.sizeof(GUID))
+                if here != lid_guid:
+                    return True
+                lid_open = bool(info.Data[0]) if info.DataLength else True
+                log("lid %s (block %s)"
+                    % ("open" if lid_open else "closed", "on" if self.blocked else "off"))
+                # The setting change is handled: TRUE means "seen". The execution
+                # state is what keeps the machine up with the lid shut.
+                self.refresh_icon()
+                return True
+            if wparam == PBT_APMQUERYSUSPEND:
+                if self.blocked:
+                    log("suspend query denied (block is on)")
+                    # A bare TRUE on this query would ALLOW the suspend, so the
+                    # legacy veto value is used instead.
+                    return BROADCAST_QUERY_DENY
+                return True
+            if wparam == PBT_APMRESUMESUSPEND:
+                log("resumed from suspend")
+                return True
+        except Exception as exc:
+            log("power broadcast error: %r" % (exc,))
+        return user32.DefWindowProcW(hwnd, WM_POWERBROADCAST, wparam, lparam)
 
     # -- hotkey --
     def register_hotkey(self, quiet=False):
@@ -543,10 +421,23 @@ class App:
     # -- menu --
     def show_menu(self):
         menu = user32.CreatePopupMenu()
-        user32.AppendMenuW(menu, MF_STRING, 1, ("Allow sleep\t" if self.blocked else "Block sleep\t") + self.hotkey)
+        if self.blocked:
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                               "Lid close: %s" % self.lid.summary())
+            if self.cfg.get("hide_windows"):
+                user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                                   "Windows hidden: %d" % self.watcher.hidden_count())
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(menu, MF_STRING, 1,
+                           ("Allow sleep\t" if self.blocked else "Block sleep\t") + self.hotkey)
         user32.AppendMenuW(menu, MF_STRING, 2, "Change hotkey...")
         user32.AppendMenuW(
-            menu, MF_STRING | (MF_CHECKED if startup_installed() else 0), 3, "Start with Windows"
+            menu, MF_STRING | (MF_CHECKED if self.cfg.get("hide_windows") else 0), 6,
+            "Hide new windows while blocked",
+        )
+        user32.AppendMenuW(
+            menu, MF_STRING | (MF_CHECKED if startup_installed() else 0), 3,
+            "Start with Windows",
         )
         user32.AppendMenuW(menu, MF_STRING, 4, "Open config file")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
@@ -573,18 +464,29 @@ class App:
             if set_startup(wanted):
                 self.cfg["start_with_windows"] = wanted
                 save_config(self.cfg)
-                log("start with windows: %s" % wanted)
+                self.refresh_icon()
+                log("start with windows: %s (%s)" % (wanted, startup_target()))
         elif command == 4:
             self.open_config()
         elif command == 5:
             self.quit()
+        elif command == 6:
+            wanted = not bool(self.cfg.get("hide_windows", True))
+            self.cfg["hide_windows"] = wanted
+            save_config(self.cfg)
+            self.watcher.set_enabled(wanted)
+            if wanted and self.blocked:
+                self.watcher.set_active(True)
+            log("hide windows: %s" % wanted)
+            self.refresh_icon()
 
     def open_config(self):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
             if not os.path.exists(CONFIG_PATH):
                 save_config(self.cfg)
-            os.startfile(CONFIG_PATH)  # noqa: S606 - opening a local text file
+            if IS_WINDOWS:
+                os.startfile(CONFIG_PATH)  # noqa: S606 - opening a local text file
         except OSError as exc:
             log("open config failed: %s" % exc)
             message_box("Could not open the config file:\n\n%s\n\n%s" % (CONFIG_PATH, exc),
@@ -684,7 +586,13 @@ class App:
         return True
 
     # -- lifecycle --
+    def prepare_shutdown(self):
+        """Undo everything that touches the machine. Safe to call more than once."""
+        self.watcher.stop()
+        self.lid.release()
+
     def quit(self):
+        self.prepare_shutdown()
         if self.cap_hwnd:
             user32.DestroyWindow(self.cap_hwnd)
         user32.DestroyWindow(self.hwnd)
@@ -692,7 +600,9 @@ class App:
     def shutdown(self):
         self.release_hotkey()
         self.remove_icon()
+        self.unregister_lid_notification()
         self.apply_state(False, "quit")
+        self.prepare_shutdown()
         for icon in (self.hicon_allowed, self.hicon_blocked):
             if icon:
                 user32.DestroyIcon(icon)
@@ -725,6 +635,15 @@ def tray_proc(hwnd, msg, wparam, lparam):
         if msg == WM_TIMER:
             app.keep_awake()
             return 0
+        if msg == WM_POWERBROADCAST:
+            return app.on_power_broadcast(hwnd, wparam, lparam)
+        if msg == WM_QUERYENDSESSION:
+            # Logoff or restart: put the power scheme back before we are killed.
+            try:
+                app.prepare_shutdown()
+            except Exception as exc:
+                log("shutdown prepare failed: %r" % (exc,))
+            return 1
         if msg == WM_CLOSE:
             app.quit()
             return 0
@@ -770,6 +689,9 @@ def already_running_notice():
 
 def main():
     global app, taskbar_created, wake_message
+    if not IS_WINDOWS:
+        print("SleepToggle runs on Windows only.", file=sys.stderr)
+        return 1
     try:
         user32.SetProcessDPIAware()
     except Exception:
@@ -785,13 +707,23 @@ def main():
     wake_message = user32.RegisterWindowMessageW(WAKE_MESSAGE_NAME)
 
     app = App()
+    log("SleepToggle %s starting (frozen=%s)"
+        % (APP_VERSION, bool(getattr(sys, "frozen", False))))
     hinst = kernel32.GetModuleHandleW(None)
     app.create_tray_window(hinst)
     app.load_icons(hinst)
     app.add_icon()
+    app.register_lid_notification()
+    app.watcher.start()
+    app.recover_lid_restore()
 
     # A block never survives a restart: start allowed, and record that.
     app.apply_state(False, "startup")
+    # The startup flag follows the real registry entry, never the other way round.
+    real_startup = startup_installed()
+    if app.cfg.get("start_with_windows") != real_startup:
+        app.cfg["start_with_windows"] = real_startup
+        save_config(app.cfg)
     if not app.register_hotkey(quiet=True):
         app.balloon("Hotkey %s is taken. Change it from the tray menu." % app.hotkey, warning=True)
     user32.SetTimer(app.hwnd, TIMER_ID, 60000, None)
