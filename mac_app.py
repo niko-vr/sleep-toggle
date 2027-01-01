@@ -219,9 +219,13 @@ class MacHotkey:
             log("hotkey registered: %s" % self.combo)
             # Carbon needs an event loop on this thread. Poll ReceiveNextEvent.
             carbon.ReceiveNextEvent.restype = c_int32
+            carbon.ReceiveNextEvent.argtypes = [
+                c_uint32, c_void_p, ctypes.c_double, ctypes.c_ubyte, POINTER(c_void_p),
+            ]
+            carbon.ReleaseEvent.argtypes = [c_void_p]
             event = c_void_p()
             while not self._stop.is_set():
-                status = carbon.ReceiveNextEvent(0, None, 0.2, True, byref(event))
+                status = carbon.ReceiveNextEvent(0, None, 0.2, 1, byref(event))
                 if status == 0 and event:
                     self.callback()
                     carbon.ReleaseEvent(event)
@@ -330,6 +334,9 @@ class MacApp:
         tk.Button(self.root, text="Quit", width=12, command=self.quit).pack(pady=8)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self.apply_state(False, "startup")
+        # Local fallback: the same combo works while the window has focus.
+        self.root.bind_all("<Control-Alt-s>", lambda _event: self.toggle("hotkey"))
+        self.root.bind_all("<Control-Alt-S>", lambda _event: self.toggle("hotkey"))
         self.hotkey_listener = MacHotkey(self.hotkey, self._hotkey_toggle)
         if not self.hotkey_listener.start():
             log("hotkey not registered: %s" % (self.hotkey_listener.error or "unknown"))
