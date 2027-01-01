@@ -501,8 +501,8 @@ class LinuxApp:
         self.hider.start()
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("420x280")
-        self.root.resizable(False, False)
+        self.root.geometry("440x340")
+        self.root.minsize(440, 340)
         icon = resource_path("sleep_allowed.png")
         if os.path.exists(icon):
             try:

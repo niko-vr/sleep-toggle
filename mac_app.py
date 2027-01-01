@@ -301,8 +301,8 @@ class MacApp:
             % (APP_VERSION, bool(getattr(sys, "frozen", False))))
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("460x280")
-        self.root.resizable(False, False)
+        self.root.geometry("480x340")
+        self.root.minsize(480, 340)
         icon = resource_path("sleep_allowed.png")
         if os.path.exists(icon):
             try:
