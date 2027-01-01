@@ -3,3 +3,7 @@ build/
 dist/
 __pycache__/
 *.spec
+SleepToggle-linux-x86_64.tar.gz
+SleepToggle-linux-amd64.deb
+SleepToggle-macos.zip
+SleepToggle-windows.zip

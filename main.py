@@ -1,6 +1,7 @@
-"""SleepToggle - tray app that blocks Windows sleep until the user switches it off.
+"""SleepToggle - blocks idle sleep until the user switches it off.
 
-Blocked state is a SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
+On Windows this is the original tray app. Blocked state is a
+SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
 ES_DISPLAY_REQUIRED) request held by this process, plus two companions:
 
 - Autostart: an optional per-user Run entry (HKCU) that points at this exe.
@@ -12,7 +13,7 @@ ES_DISPLAY_REQUIRED) request held by this process, plus two companions:
   changed.
 
 The Win32 bindings and those three features live in win_platform.py.
-Standard library only: ctypes for Win32, tkinter is not used at all.
+Linux and Mac builds use linux_app.py and mac_app.py.
 """
 
 import ctypes
@@ -21,10 +22,7 @@ import os
 import sys
 from ctypes import wintypes as wt
 
-from win_platform import *  # noqa: F401,F403 - Win32 constants, handles and helpers
-from win_platform import log
-
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 DEFAULT_HOTKEY = "Ctrl+Alt+S"
 MUTEX_NAME = "Local\\SleepToggle-single-instance"
 WAKE_MESSAGE_NAME = "SleepToggleWakeUp"
@@ -689,9 +687,13 @@ def already_running_notice():
 
 def main():
     global app, taskbar_created, wake_message
-    if not IS_WINDOWS:
-        print("SleepToggle runs on Windows only.", file=sys.stderr)
-        return 1
+    if sys.platform == "darwin":
+        from mac_app import run
+        return run()
+    if os.name != "nt":
+        from linux_app import run
+        return run()
+
     try:
         user32.SetProcessDPIAware()
     except Exception:
@@ -740,6 +742,17 @@ def main():
     if mutex:
         kernel32.CloseHandle(mutex)
     return 0
+
+
+def _bind_windows():
+    """Import the Win32 layer only on Windows so Linux and Mac can start."""
+    if os.name != "nt":
+        return
+    import win_platform as _win
+    globals().update({name: getattr(_win, name) for name in dir(_win) if not name.startswith("_")})
+
+
+_bind_windows()
 
 
 if __name__ == "__main__":

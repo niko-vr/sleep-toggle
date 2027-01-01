@@ -1,41 +1,94 @@
-# SleepToggle 1.1.0
+# SleepToggle 1.2.0
 
-A small Windows tray utility that stops the machine from going to sleep while
-you need it awake, and returns to normal Windows behaviour when you switch it
-off. Personal tool, one user, no installer.
+A small desktop tool that stops the machine from going to sleep while you need
+it awake, and returns to normal sleep when you switch it off. Ready-made
+packages are built for Windows, Linux, and Mac. You do not need Python or a
+compiler to use them.
 
 - Repository: <https://github.com/niko-vr/sleep-toggle>
-- Download the built app (Windows 64-bit): open the latest release,
-  <https://github.com/niko-vr/sleep-toggle/releases/latest>, and take the
-  `SleepToggle-windows.zip` asset. Unzip the folder, then run
-  `SleepToggle.exe` inside it. The whole folder is needed: the program is a
-  one-folder build.
 - Default hotkey: `Ctrl+Alt+S` — press it once to stop sleep, press it again to
-  let Windows sleep again.
+  let the machine sleep again.
+
+## Download
+
+Open the latest release,
+<https://github.com/niko-vr/sleep-toggle/releases/latest>, and take the package
+for your system:
+
+| System | File | How to start |
+|---|---|---|
+| Windows 64-bit | `SleepToggle-windows.zip` | Unzip the folder, then run `SleepToggle.exe` inside it. The whole folder is needed. |
+| Linux 64-bit | `SleepToggle-linux-amd64.deb` or `SleepToggle-linux-x86_64.tar.gz` | Install the `.deb`, or unpack the tarball and run `SleepToggle`. |
+| Mac (Apple Silicon) | `SleepToggle-macos.zip` | Unzip, then open `SleepToggle.app`. If Gatekeeper blocks an unsigned app, right-click the app and choose Open. |
+
+A pull request or a manual **Actions** run also keeps those packages as build
+artifacts. A `v*` tag attaches them to the GitHub release.
 
 ## What it does
 
-- Two states: **sleep allowed** (normal Windows) and **sleep blocked**.
-- The app starts in *sleep allowed*. Nothing changes until you press the hotkey,
-  and a start at login does not switch the block on by itself.
-- Blocked is a `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
-  ES_DISPLAY_REQUIRED)` request held by the running process. No `powercfg` call
-  for idle sleep, no registry power key. The request is released the moment you
-  switch the block off, and it cannot outlive the app: quit the app and Windows
-  sleeps as usual.
-- The tray icon shows the state: dim moon = sleep allowed, amber sun = sleep
-  blocked. The tooltip shows the state, the current hotkey and, while blocked,
-  the lid status and the number of hidden windows.
-- One instance only. A second launch asks the running copy to flash a tray
-  message and exits.
+- Two states: **sleep allowed** and **sleep blocked**.
+- The app starts in *sleep allowed*. Nothing changes until you press the hotkey
+  or the Block sleep button, and a start at login does not switch the block on
+  by itself.
+- The block is held by the running process. Quit the app and the machine sleeps
+  as usual.
 
-## Blocked state: three things happen together
+### Windows
+
+- Blocked is a `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
+  ES_DISPLAY_REQUIRED)` request. No `powercfg` call for idle sleep, no registry
+  power key.
+- The tray icon shows the state: dim moon = sleep allowed, amber sun = sleep
+  blocked.
+- While blocked, new top-level windows are hidden, and a closed lid does not
+  sleep the machine when Windows allows the power-scheme change.
+- One instance only.
+
+The rest of the Windows tray, lid, and window-hiding behaviour is unchanged
+from 1.1.0. See the Windows sections below.
+
+### Linux
+
+- The Linux build is a small window with **Block sleep** / **Allow sleep**, the
+  same hotkey, optional start at login (`~/.config/autostart`), and optional
+  hiding of new windows.
+- Sleep is blocked with the strongest method the session allows:
+  1. `systemd-inhibit` for idle, sleep, and lid switch, when logind is running.
+  2. The session D-Bus ScreenSaver or PowerManagement inhibit, when that
+     service is on the bus.
+  3. The X11 screensaver: blanking off, plus a periodic reset while blocked.
+- A closed lid is held only when logind accepts `handle-lid-switch`. If the
+  session has no logind (some containers and this project's Linux check VM),
+  idle blanking can still be held through X11, and the window says the lid is
+  not covered.
+- Window hiding works on X11 when `xdotool` is installed. Wayland compositors
+  generally do not let one app hide another app's windows, so that switch does
+  nothing there. Sleep blocking itself still runs.
+- Config and log: `~/.config/SleepToggle/`.
+
+### Mac
+
+- The Mac build is `SleepToggle.app`, a small window with the same toggle and
+  hotkey, plus optional start at login.
+- Idle sleep and display sleep are held with `IOPMAssertionCreateWithName`
+  (`PreventUserIdleSystemSleep` and `PreventUserIdleDisplaySleep`), the same
+  kind of request `caffeinate` uses. If that call fails, the app starts
+  `caffeinate -dims` instead.
+- A closed lid still sleeps unless an external display is attached. macOS does
+  not give a normal app a lid-close override.
+- Hiding other apps' windows needs Accessibility permission and is not turned
+  on by this build. The sleep toggle does not need that permission.
+- Config and log: `~/Library/Application Support/SleepToggle/`.
+
+## Windows: blocked state
+
+While the Windows block is on, three things happen together:
 
 1. **Idle sleep is blocked** — the execution-state request above.
 2. **New windows are hidden** — see below. This has its own switch.
 3. **A closed lid does not sleep the machine** — see below.
 
-## Window hiding
+## Window hiding (Windows)
 
 While the block is on, any top-level window that appears is hidden at once and
 stays hidden. When the block ends, the app shows those windows again.
@@ -58,7 +111,7 @@ that never showed before the block stays as it is. Window hiding needs the app
 running — a hidden window cannot be restored by a process that is gone, so the
 app restores windows before it exits.
 
-## Closed lid
+## Closed lid (Windows)
 
 While the block is on, closing the lid does not sleep the machine:
 
@@ -83,9 +136,11 @@ after a normal exit.
 
 ## Default hotkey
 
-`Ctrl+Alt+S` — works whatever window has focus, no admin rights.
+`Ctrl+Alt+S` — works whatever window has focus, no admin rights. On Linux the
+hotkey needs an X11 display. On Mac it uses a Carbon hotkey and does not need
+Accessibility permission.
 
-## Menu
+## Windows menu
 
 Right-click the tray icon:
 
@@ -110,7 +165,7 @@ flag is copied from the registry, so the two cannot drift apart.
 
 A login start is a normal start: sleep stays allowed.
 
-## How to change the hotkey
+## How to change the hotkey (Windows)
 
 1. Right-click the tray icon, choose **Change hotkey...**
 2. Press the new combination (at least one of Ctrl, Alt, Shift, Win, plus one key).
@@ -119,59 +174,81 @@ A login start is a normal start: sleep stays allowed.
    active at once — no restart.
 4. `Esc` or the window close button cancels.
 
+Linux and Mac builds keep the default hotkey. Change it by editing `hotkey` in
+the config file and restarting the app.
+
 ## Files
 
-- Config: `%APPDATA%\SleepToggle\config.json` — `hotkey`, `start_with_windows`,
-  `last_state`, `hide_windows`, and `lid_restore` only while a blocked session
-  has a power-scheme change to undo.
-- Log: `%APPDATA%\SleepToggle\sleep-toggle.log` — one line per state change,
-  hotkey change, hidden or shown window, lid change and power-scheme change,
-  with timestamps (the app's liveness signal).
-- Program: `dist\SleepToggle\SleepToggle.exe` after a build (a folder build;
-  measured 0.6 s from a cold start to the tray icon on this machine).
+Windows:
+
+- Config: `%APPDATA%\SleepToggle\config.json`
+- Log: `%APPDATA%\SleepToggle\sleep-toggle.log`
+- Program: `dist\SleepToggle\SleepToggle.exe` after a build
+
+Linux:
+
+- Config: `~/.config/SleepToggle/config.json`
+- Log: `~/.config/SleepToggle/sleep-toggle.log`
+- State: `~/.config/SleepToggle/state.txt` (`blocked` or `allowed`)
+
+Mac:
+
+- Config: `~/Library/Application Support/SleepToggle/config.json`
+- Log: `~/Library/Application Support/SleepToggle/sleep-toggle.log`
+- State: `~/Library/Application Support/SleepToggle/state.txt`
 
 `last_state` records the state you last chose, but a new process always starts
 with sleep allowed. A stale "blocked" record never takes effect.
 
 ## Build
 
-Local build (Python on Windows):
+End users should download a package. These commands are for maintainers.
+
+Windows (Python on Windows):
 
 ```
 build.bat
 ```
 
-It creates `.venv`, installs PyInstaller, draws the icons, and produces
-`dist\SleepToggle\SleepToggle.exe`. `--onedir` is used on purpose: onefile
-unpacks into `%TEMP%` on every launch and costs seconds of startup. Nothing but
-the standard library is bundled, so the folder is about 12 MB.
+Linux:
 
-GitHub Actions build: `.github/workflows/build.yml` runs the same PyInstaller
-command on `windows-latest`.
+```
+sh build.sh
+```
 
-- A push of a `v*` tag (for example `v1.1.0`) builds the .exe and attaches
-  `SleepToggle-windows.zip` to the release of that tag.
-- A manual run is available from the **Actions** tab: pick `build` and click
-  **Run workflow**. A manual run keeps the zip as a build artifact; it makes no
-  release, because no tag is pushed.
+Mac:
+
+```
+sh build_mac.sh
+```
+
+GitHub Actions: `.github/workflows/build.yml` builds all three systems.
+
+- A push of a `v*` tag builds the packages and attaches them to the release.
+- A pull request or a manual run keeps the packages as build artifacts and
+  makes no release.
 - The workflow makes no tag and no version bump. Do both by hand before a
   release.
 
 ## Remove the app completely
 
-1. Right-click the tray icon, untick **Start with Windows** (removes the Run
-   entry), then choose **Quit**.
-2. Delete the program folder (`dist\SleepToggle`, or the copy you placed
-   elsewhere).
-3. Delete `%APPDATA%\SleepToggle` (config and log).
+Windows:
 
-Windows needs no other cleanup: no service, no scheduled task and no registry
-power key is ever written. The only machine setting this app can change is the
-active power scheme's lid-close action, and only while the block is on; it goes
-back on release and on exit.
+1. Right-click the tray icon, untick **Start with Windows**, then choose **Quit**.
+2. Delete the program folder.
+3. Delete `%APPDATA%\SleepToggle`.
 
-## Note on antivirus
+Linux: quit the app, remove the package or the unpacked folder, delete
+`~/.config/SleepToggle` and `~/.config/autostart/sleeptoggle.desktop`.
+
+Mac: quit the app, delete `SleepToggle.app`, delete
+`~/Library/Application Support/SleepToggle` and
+`~/Library/LaunchAgents/com.nikovr.sleeptoggle.plist` if start at login was on.
+
+## Note on antivirus and Gatekeeper
 
 PyInstaller executables are sometimes flagged as unrecognised by SmartScreen.
 That is a packaging trait, not malware. If it happens, add the program folder
 as a targeted exclusion — never turn protection off system-wide.
+
+The Mac app is unsigned. The first open may need right-click → Open.

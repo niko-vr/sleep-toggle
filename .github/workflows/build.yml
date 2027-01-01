@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -22,16 +23,18 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
+      - name: Draw icons
+        run: python gen_icons.py
+
       - name: Build SleepToggle.exe
-        # One command, folded from these lines: no PowerShell backtick
-        # continuations, which break if an editor leaves trailing spaces.
-        # win_platform.py is found through the import in main.py, and both
-        # icons are committed, so --icon and --add-data always resolve.
         run: >
           python -m PyInstaller --noconfirm --clean --onedir --windowed
           --name SleepToggle
           --icon assets\sleep_allowed.ico
           --add-data "assets;assets"
+          --hidden-import linux_app
+          --hidden-import mac_app
+          --hidden-import desktop_common
           main.py
 
       - name: Zip the build
@@ -49,3 +52,67 @@ jobs:
         with:
           files: SleepToggle-windows.zip
           generate_release_notes: true
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python -m pip install --upgrade pip pyinstaller
+
+      - name: Test shared helpers
+        run: python -m unittest tests.test_desktop_common
+
+      - name: Build Linux packages
+        run: sh build.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SleepToggle-linux
+          path: |
+            SleepToggle-linux-x86_64.tar.gz
+            SleepToggle-linux-amd64.deb
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            SleepToggle-linux-x86_64.tar.gz
+            SleepToggle-linux-amd64.deb
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build Mac app
+        run: sh build_mac.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SleepToggle-macos
+          path: SleepToggle-macos.zip
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SleepToggle-macos.zip
