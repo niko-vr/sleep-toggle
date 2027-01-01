@@ -2,11 +2,14 @@
 
 sleep_allowed.ico - dim blue circle with a crescent moon (sleep will happen)
 sleep_blocked.ico - warm circle with a bright sun (sleep is blocked)
+
+Linux and Mac builds also get PNG copies of the same drawings.
 """
 
 import math
 import os
 import struct
+import zlib
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 SIZES = (16, 24, 32, 48, 64, 128, 256)
@@ -94,10 +97,33 @@ def write_ico(path, rule):
     print("wrote %s (%d bytes)" % (path, len(out)))
 
 
+def png_chunk(tag, data):
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def write_png(path, rule, size=64):
+    rows = render(size, rule)
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        for r, g, b, a in row:
+            raw += bytes((r, g, b, a))
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr)
+    png += png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    png += png_chunk(b"IEND", b"")
+    with open(path, "wb") as handle:
+        handle.write(png)
+    print("wrote %s (%d bytes)" % (path, len(png)))
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     write_ico(os.path.join(OUT_DIR, "sleep_allowed.ico"), allowed)
     write_ico(os.path.join(OUT_DIR, "sleep_blocked.ico"), blocked)
+    write_png(os.path.join(OUT_DIR, "sleep_allowed.png"), allowed)
+    write_png(os.path.join(OUT_DIR, "sleep_blocked.png"), blocked)
 
 
 if __name__ == "__main__":
